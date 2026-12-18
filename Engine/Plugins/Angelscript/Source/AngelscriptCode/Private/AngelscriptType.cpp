@@ -556,7 +556,24 @@ FString FAngelscriptType::BuildFunctionDeclaration(const FAngelscriptTypeUsage& 
 
 		Declaration += ArgumentTypes[i].GetAngelscriptDeclaration(FAngelscriptType::EAngelscriptDeclarationMode::FunctionArgument);
 		Declaration += TEXT(" ");
-		Declaration += ArgumentNames[i];
+
+		// Argument names come from FName property names. A cooked game keeps one spelling per FName (the first one
+		// registered; WITH_CASE_PRESERVING_NAME is editor-only), so an argument named e.g. Float or Int64 can arrive here as
+		// 'float' / 'int64', which are script keywords, and the whole declaration then fails to register. Suffix any name
+		// that the script engine's tokenizer does not read as exactly one identifier. Valid names are emitted unchanged.
+		{
+			FString ArgumentName = ArgumentNames[i];
+			asCScriptEngine* ScriptEngine = (asCScriptEngine*)FAngelscriptManager::Get().Engine;
+			FTCHARToUTF8 NameUtf8(*ArgumentName);
+			size_t TokenLength = 0;
+			if (ScriptEngine != nullptr && NameUtf8.Length() > 0
+				&& (ScriptEngine->tok.GetToken(NameUtf8.Get(), NameUtf8.Length(), &TokenLength) != ttIdentifier
+					|| TokenLength != (size_t)NameUtf8.Length()))
+			{
+				ArgumentName += TEXT("_");
+			}
+			Declaration += ArgumentName;
+		}
 
 		if (i > LastArgumentWithoutDefault)
 		{
