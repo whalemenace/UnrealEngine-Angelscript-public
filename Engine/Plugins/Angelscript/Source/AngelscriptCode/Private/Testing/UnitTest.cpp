@@ -18,6 +18,10 @@
 #include "HAL/Platform.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/FeedbackContext.h"
+#include "Logging/StructuredLog.h"
+#include "HAL/CriticalSection.h"
+#include "Misc/ScopeLock.h"
+#include <atomic>
 #include "NavigationSystem.h"
 #include "Templates/Models.h"
 #include "UObject/UObjectGlobals.h"
@@ -167,29 +171,166 @@ void BindForceGarbageCollectionNow(FAngelscriptBinds& T)
 		});
 }
 
-// This class picks up Angelscript errors that aren't coming through ReportError in FAngelscriptTest.
+// Picks up Angelscript errors that aren't coming through ReportError in FAngelscriptTest.
 // Otherwise a test would fail in the Unreal test framework but not on hot reload if a test used, say, Error().
 // We only need this for hot reload: if we run tests through Unreal it has its own similar output device.
-class FUnitTestHotReloadFeedbackContext : public FFeedbackContext
+//
+// An Error-level line reaches the log by two doors, and a test must see it at exactly one of them.
+//  - GWarn: UE_LOG at Error, Warning and Display goes to GWarn, not GLog (Logging/LogMacros.cpp FMsg::LogfImplV and
+//    FMsg::LogV, Logging/StructuredLog.cpp DispatchLogRecord), through Serialize (3 or 4 arguments) or SerializeRecord.
+//  - GLog: a line logged straight to GLog, and everything GWarn forwards on.
+// This used to be ONE device that was both GWarn and an output of GLog, and it overrode only the 3-argument Serialize. A structured
+// Error (every UE_LOG with a format string) arrives on SerializeRecord, which FFeedbackContext::SerializeRecord does not hand to Serialize
+// (Misc/FeedbackContext.cpp:64-86; it forwards to GLog only if !GLog->IsRedirectingTo(this), and the device IS in GLog), so the line
+// vanished: no capture, no log file, nothing, and a failed assertion read [OK]. Now:
+//  - the GWarn device overrides all three entry points, collects Error-level lines and forwards EVERY line to the original GWarn, so the
+//    console and the log file get each line exactly as often as they do outside a test;
+//  - the GLog device is a separate FOutputDevice (it is not a second GWarn, so it can never be "redirecting to itself") that collects an
+//    Error line only when it did not come through the GWarn device on this thread (the original GWarn forwards to GLog, which would count
+//    it twice);
+//  - the GLog device is not armed while GLog->AddOutputDevice replays the log backlog to it (Misc/OutputDeviceRedirector.cpp:769-771),
+//    which would hand a test the earlier tests' lines.
+// How deep this thread is inside a forward to the original GWarn. Per thread on purpose: the question "is this GLog line the copy my own
+// GWarn forward is passing on" is about the calling thread only, so another thread logging at the same time can neither hide nor double it.
+static thread_local int32 GUnitTestForwardDepth = 0;
+
+class FUnitTestErrorCollector
 {
 public:
-	// FOutputDevice interface.
-	virtual void Serialize(const TCHAR* V, ELogVerbosity::Type Verbosity, const class FName& Category) override
+	void Arm() { bArmed.store(true); }
+	void Disarm() { bArmed.store(false); }
+
+	void Add(const TCHAR* Message)
 	{
-		if (Verbosity == ELogVerbosity::Error)
-		{
-			ErrorMessages.Add(FString(V));
-		}
+		FScopeLock ScopeLock(&Lock);
+		ErrorMessages.Add(FString(Message));
 	}
 
-	// Returns any Error-level logs received while this object was registered as a log device.
-	const TArray<FString>& GetErrorMessages() const
+	void AddRecord(const UE::FLogRecord& Record)
 	{
+		TStringBuilder<512> Text;
+		Record.FormatMessageTo(Text);
+		Add(*Text);
+	}
+
+	// Whether a line seen by the GLog device counts: armed, and not a line the GWarn device on this very thread is forwarding.
+	bool ShouldCollectFromGLog() const
+	{
+		return bArmed.load() && GUnitTestForwardDepth == 0;
+	}
+
+	// Returns any Error-level logs received while the devices were registered.
+	TArray<FString> GetErrorMessages() const
+	{
+		FScopeLock ScopeLock(&Lock);
 		return ErrorMessages;
 	}
 
 private:
+	mutable FCriticalSection Lock;
 	TArray<FString> ErrorMessages;
+	std::atomic<bool> bArmed{false};
+};
+
+// The GWarn half (see FUnitTestErrorCollector).
+class FUnitTestHotReloadFeedbackContext : public FFeedbackContext
+{
+public:
+	FUnitTestHotReloadFeedbackContext(FUnitTestErrorCollector& InCollector, FFeedbackContext* InOriginal)
+		: Collector(InCollector)
+		, Original(InOriginal)
+	{
+	}
+
+	// FOutputDevice interface.
+	virtual void Serialize(const TCHAR* V, ELogVerbosity::Type Verbosity, const class FName& Category) override
+	{
+		if ((Verbosity & ELogVerbosity::VerbosityMask) == ELogVerbosity::Error)
+		{
+			Collector.Add(V);
+		}
+		if (Original)
+		{
+			FForwardScope Scope;
+			Original->Serialize(V, Verbosity, Category);
+		}
+	}
+
+	virtual void Serialize(const TCHAR* V, ELogVerbosity::Type Verbosity, const class FName& Category, double Time) override
+	{
+		if ((Verbosity & ELogVerbosity::VerbosityMask) == ELogVerbosity::Error)
+		{
+			Collector.Add(V);
+		}
+		if (Original)
+		{
+			FForwardScope Scope;
+			Original->Serialize(V, Verbosity, Category, Time);
+		}
+	}
+
+	virtual void SerializeRecord(const UE::FLogRecord& Record) override
+	{
+		if ((Record.GetVerbosity() & ELogVerbosity::VerbosityMask) == ELogVerbosity::Error)
+		{
+			Collector.AddRecord(Record);
+		}
+		if (Original)
+		{
+			FForwardScope Scope;
+			Original->SerializeRecord(Record);
+		}
+	}
+
+private:
+	// Marks this thread as inside the forward to the original GWarn, so the GLog device skips the copy that GWarn passes on to GLog.
+	struct FForwardScope
+	{
+		FForwardScope() { ++GUnitTestForwardDepth; }
+		~FForwardScope() { --GUnitTestForwardDepth; }
+	};
+
+	FUnitTestErrorCollector& Collector;
+	FFeedbackContext* Original;
+};
+
+// The GLog half (see FUnitTestErrorCollector). Collects only; it never writes anywhere, so adding it to GLog changes no output.
+class FUnitTestHotReloadLogSink : public FOutputDevice
+{
+public:
+	explicit FUnitTestHotReloadLogSink(FUnitTestErrorCollector& InCollector)
+		: Collector(InCollector)
+	{
+	}
+
+	// FOutputDevice interface.
+	virtual void Serialize(const TCHAR* V, ELogVerbosity::Type Verbosity, const class FName& Category) override
+	{
+		if ((Verbosity & ELogVerbosity::VerbosityMask) == ELogVerbosity::Error && Collector.ShouldCollectFromGLog())
+		{
+			Collector.Add(V);
+		}
+	}
+
+	virtual void Serialize(const TCHAR* V, ELogVerbosity::Type Verbosity, const class FName& Category, double Time) override
+	{
+		Serialize(V, Verbosity, Category);
+	}
+
+	virtual void SerializeRecord(const UE::FLogRecord& Record) override
+	{
+		if ((Record.GetVerbosity() & ELogVerbosity::VerbosityMask) == ELogVerbosity::Error && Collector.ShouldCollectFromGLog())
+		{
+			Collector.AddRecord(Record);
+		}
+	}
+
+	// Synchronous, on the logging thread: the forward marker above is per thread, and a test reads the result right after it runs.
+	virtual bool CanBeUsedOnAnyThread() const override { return true; }
+	virtual bool CanBeUsedOnMultipleThreads() const override { return true; }
+
+private:
+	FUnitTestErrorCollector& Collector;
 };
 
 AS_FORCE_LINK const FAngelscriptBinds::FBind Bind_AngelscriptUnitTesting(FAngelscriptBinds::EOrder::Late, [] {
@@ -339,25 +480,29 @@ bool RunOneUnitTestHotReload(FAngelscriptTest& T)
 	}
 #endif
 
-	// On hot reload we need to install our own log device so we pick up Error-level logs outside the
-	// test framework.
-	FUnitTestHotReloadFeedbackContext LogDevice;
+	// On hot reload we need to install our own log devices so we pick up Error-level logs outside the
+	// test framework (see FUnitTestErrorCollector for why there are two and how a line is counted once).
+	FUnitTestErrorCollector Collector;
+	FUnitTestHotReloadLogSink LogSink(Collector);
 	FFeedbackContext* OriginalGWarn = GWarn;
-	GWarn = &LogDevice;
-	GLog->AddOutputDevice(&LogDevice);
+	FUnitTestHotReloadFeedbackContext WarnDevice(Collector, OriginalGWarn);
+	GLog->AddOutputDevice(&LogSink); // replays the backlog to the sink: not armed yet, so a test sees none of it
+	Collector.Arm();
+	GWarn = &WarnDevice;
 
 	double TestStartTime = FPlatformTime::Seconds();
 	UE_LOG(Angelscript, Log, TEXT("[RUN]    %s"), *T.QualifiedTestName());
 
 	RunOneUnitTest(T);
 
-	GLog->RemoveOutputDevice(&LogDevice);
 	GWarn = OriginalGWarn;
+	Collector.Disarm();
+	GLog->RemoveOutputDevice(&LogSink);
 	double ElapsedSecs = FPlatformTime::Seconds() - TestStartTime;
 
 	// We also need to replicate the AddExpectedError mechanism from Unreal's test framework.
 	int NumErrors = 0;
-	for (const FString& ErrorMsg: LogDevice.GetErrorMessages())
+	for (const FString& ErrorMsg: Collector.GetErrorMessages())
 	{
 		if (T.IsExpectedError(ErrorMsg))
 		{
